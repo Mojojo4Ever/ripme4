@@ -27,8 +27,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,6 +43,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.parser.Parser;
 import org.mp4parser.Container;
 import org.mp4parser.muxer.Movie;
 import org.mp4parser.muxer.Track;
@@ -75,6 +81,21 @@ public class RedditRipper extends AlbumRipper {
     //private static final String USER_AGENT = "ripme by /u/4_pr0n github.com/4pr0n/ripme";
 
     private long lastRequestTime = 0;
+
+    /** Bare links in comment text (the comment's HTML anchors are read as well). */
+    private static final Pattern COMMENT_URL = Pattern.compile("https?://[^\\s<>\"'\\[\\]()]+");
+
+    /** Fullname (t3_xxx) of the post whose comments are being read, needed to load collapsed comments. */
+    private String currentLinkId = null;
+    /** Requests made so far in this rip to load collapsed ("load more" / "continue this thread") comments. */
+    private int moreCommentRequests = 0;
+    /** Comments already read in this rip (collapsed batches can overlap) and comment links already handed off. */
+    private final Set<String> seenComments = new HashSet<>();
+    private final Set<String> seenCommentLinks = new HashSet<>();
+
+    private static boolean ripCommentLinks() {
+        return Utils.getConfigBoolean("reddit.rip_comment_links", true);
+    }
 
     private Boolean shouldAddURL() {
         return (alreadyDownloadedUrls >= Utils.getConfigInteger("history.end_rip_after_already_seen", 1000000000) && !isThisATest());
@@ -192,7 +213,7 @@ public class RedditRipper extends AlbumRipper {
         long timeDiff = System.currentTimeMillis() - lastRequestTime;
         if (timeDiff < SLEEP_TIME) {
             try {
-                Thread.sleep(timeDiff);
+                Thread.sleep(SLEEP_TIME - timeDiff);
             } catch (InterruptedException e) {
                 logger.warn("[!] Interrupted while waiting to load next page", e);
                 return new JSONArray();
@@ -227,8 +248,21 @@ public class RedditRipper extends AlbumRipper {
     private void parseJsonChild(JSONObject child) {
         String kind = child.getString("kind");
         JSONObject data = child.getJSONObject("data");
+        boolean commentLinks = ripCommentLinks();
+
+        if (kind.equals("more")) {
+            // Collapsed comments: "load more comments" or "continue this thread"
+            if (commentLinks) {
+                loadMoreComments(data);
+            }
+            return;
+        }
+        if (commentLinks && kind.equals("t1") && !seenComments.add(data.optString("name", data.optString("id")))) {
+            return; // already read, e.g. returned again by a collapsed-comments request
+        }
 
         //Upvote filtering
+        boolean inScoreRange = true;
         if (Utils.getConfigBoolean("reddit.rip_by_upvote", false)){
             int score = data.getInt("score");
             int maxScore = Utils.getConfigInteger("reddit.max_upvotes", Integer.MAX_VALUE);
@@ -238,16 +272,34 @@ public class RedditRipper extends AlbumRipper {
 
                 String message = "Skipping post with score outside specified range of " + minScore + " to " + maxScore;
                 sendUpdate(RipStatusMessage.STATUS.DOWNLOAD_WARN, message);
-                return; //Outside specified range, do not download
+                if (!commentLinks || !kind.equals("t1")) {
+                    return; //Outside specified range, do not download
+                }
+                inScoreRange = false; // skip this comment's links, but still read its replies
             }
         }
 
         if (kind.equals("t1")) {
             // Comment
-            handleBody(data.getString("body"), data.getString("id"), "");
+            if (!commentLinks) {
+                handleBody(data.getString("body"), data.getString("id"), "");
+                return;
+            }
+            if (currentLinkId == null && data.has("link_id")) {
+                currentLinkId = data.getString("link_id");
+            }
+            if (inScoreRange) {
+                for (String link : getCommentLinks(data)) {
+                    if (seenCommentLinks.add(link)) {
+                        handleURL(link, data.getString("id"), "");
+                    }
+                }
+            }
+            parseReplies(data);
         }
         else if (kind.equals("t3")) {
             // post
+            currentLinkId = data.optString("name", currentLinkId);
             if (data.getBoolean("is_self")) {
                 // TODO Parse self text
                 handleBody(data.getString("selftext"), data.getString("id"), data.getString("title"));
@@ -257,14 +309,211 @@ public class RedditRipper extends AlbumRipper {
                 // Get link
                 handleURL(data.getString("url"), data.getString("id"), data.getString("title"));
             }
-            if (data.has("replies") && data.get("replies") instanceof JSONObject) {
-                JSONArray replies = data.getJSONObject("replies")
-                                        .getJSONObject("data")
-                                        .getJSONArray("children");
-                for (int i = 0; i < replies.length(); i++) {
-                    parseJsonChild(replies.getJSONObject(i));
+            parseReplies(data);
+        }
+    }
+
+    /** Reads the replies nested under a post or comment, if Reddit included them. */
+    private void parseReplies(JSONObject data) {
+        if (!(data.has("replies") && data.get("replies") instanceof JSONObject)) {
+            return;
+        }
+        JSONArray replies = data.getJSONObject("replies")
+                                .getJSONObject("data")
+                                .getJSONArray("children");
+        for (int i = 0; i < replies.length() && !isStopped(); i++) {
+            try {
+                parseJsonChild(replies.getJSONObject(i));
+            } catch (Exception e) {
+                logger.debug("Skipping reply " + i + " of " + data.optString("name") + ": " + e);
+            }
+        }
+    }
+
+    /** Counts one more collapsed-comments request against reddit.comments.max_more_requests; false once the limit is reached. */
+    private boolean takeMoreCommentsRequest() {
+        int max = Utils.getConfigInteger("reddit.comments.max_more_requests", 50);
+        if (moreCommentRequests >= max || isStopped()) {
+            if (moreCommentRequests == max) {
+                moreCommentRequests++; // warn only once
+                sendUpdate(RipStatusMessage.STATUS.DOWNLOAD_WARN, "Not loading more collapsed comments: reached reddit.comments.max_more_requests = " + max);
+            }
+            return false;
+        }
+        moreCommentRequests++;
+        return true;
+    }
+
+    /**
+     * Loads collapsed comments so the links in them are downloaded too.
+     * A "more" object either lists the ids of hidden comments ("load more comments"), which are fetched in batches of
+     * 100 from /api/morechildren, or lists none ("continue this thread"), in which case the parent comment's own page
+     * is loaded and its replies are read.
+     */
+    private void loadMoreComments(JSONObject more) {
+        if (currentLinkId == null || !currentLinkId.startsWith("t3_")) {
+            return;
+        }
+        try {
+            JSONArray ids = more.optJSONArray("children");
+            if (ids == null || ids.length() == 0) {
+                String parent = more.optString("parent_id", "");
+                if (!parent.startsWith("t1_") || !takeMoreCommentsRequest()) {
+                    return;
+                }
+                URL threadURL = new URI("https://www.reddit.com/comments/" + currentLinkId.substring(3)
+                        + "/_/" + parent.substring(3) + ".json").toURL();
+                JSONArray page = getJsonArrayFromURL(threadURL);
+                if (page.length() < 2) {
+                    return;
+                }
+                JSONArray children = page.getJSONObject(1).getJSONObject("data").getJSONArray("children");
+                for (int i = 0; i < children.length(); i++) {
+                    JSONObject c = children.getJSONObject(i);
+                    if (parent.equals(c.getJSONObject("data").optString("name"))) {
+                        parseReplies(c.getJSONObject("data")); // the parent itself was read already
+                    } else {
+                        parseJsonChild(c);
+                    }
+                }
+                return;
+            }
+            for (int start = 0; start < ids.length(); start += 100) {
+                if (!takeMoreCommentsRequest()) {
+                    return;
+                }
+                List<String> batch = new ArrayList<>();
+                for (int i = start; i < Math.min(start + 100, ids.length()); i++) {
+                    batch.add(ids.getString(i));
+                }
+                URL moreURL = new URI("https://www.reddit.com/api/morechildren.json?api_type=json&link_id="
+                        + currentLinkId + "&children=" + String.join(",", batch)).toURL();
+                JSONArray things = getJsonArrayFromURL(moreURL).getJSONObject(0)
+                        .getJSONObject("json").getJSONObject("data").getJSONArray("things");
+                for (int i = 0; i < things.length() && !isStopped(); i++) {
+                    try {
+                        parseJsonChild(things.getJSONObject(i));
+                    } catch (Exception e) {
+                        logger.debug("Skipping collapsed comment " + i + ": " + e);
+                    }
                 }
             }
+        } catch (IOException | URISyntaxException | JSONException e) {
+            logger.warn("[!] Could not load collapsed comments under " + more.optString("parent_id") + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * The links worth trying to download from one comment (a "t1" object's data), in order:
+     * images and GIFs posted in the comment itself (media_metadata), then the comment's hyperlinks (anchors in body_html),
+     * then bare URLs in its text. Only http(s) links; duplicates (including the same i.redd.it/preview.redd.it file with
+     * different size parameters) are returned once.
+     */
+    /**
+     * preview.redd.it serves resized, recompressed copies (?width=640&amp;auto=webp...); the uploaded file itself is at
+     * i.redd.it under the same id. Handles both "abc123.png" and the newer "some-title-v0-abc123.png" names.
+     */
+    private static final Pattern REDDIT_PREVIEW = Pattern.compile(
+            "^https?://preview\\.redd\\.it/(?:[^/?#]*-v0-)?([a-zA-Z0-9]+)\\.(jpe?g|png|gif|webp)(?:[?#].*)?$",
+            Pattern.CASE_INSENSITIVE);
+
+    /** The original, full-resolution i.redd.it address for a preview.redd.it image link; other links are returned unchanged. */
+    public static String toOriginalImageURL(String url) {
+        Matcher m = REDDIT_PREVIEW.matcher(url);
+        if (m.matches()) {
+            return "https://i.redd.it/" + m.group(1) + "." + m.group(2).toLowerCase();
+        }
+        return url;
+    }
+
+    /**
+     * The original file of an image or GIF uploaded to Reddit (a media_metadata entry: id plus mime type "m"),
+     * or null when it is not a Reddit upload (e.g. a "giphy|..." embed) or the type is unknown.
+     */
+    static String getOriginalMediaURL(String id, JSONObject item) {
+        if (id == null || !id.matches("[a-zA-Z0-9]+")) {
+            return null;
+        }
+        String e = item.optString("e", "Image");
+        if (!e.equals("Image") && !e.equals("AnimatedImage")) {
+            return null;
+        }
+        String mime = item.optString("m", "").toLowerCase();
+        String ext;
+        switch (mime) {
+            case "image/jpg":
+            case "image/jpeg": ext = "jpg"; break;
+            case "image/png":  ext = "png"; break;
+            case "image/gif":  ext = "gif"; break;
+            case "image/webp": ext = "webp"; break;
+            default: return null;
+        }
+        return "https://i.redd.it/" + id + "." + ext;
+    }
+
+    public static List<String> getCommentLinks(JSONObject comment) {
+        Set<String> keys = new HashSet<>();
+        Set<String> links = new LinkedHashSet<>();
+
+        JSONObject media = comment.optJSONObject("media_metadata");
+        if (media != null) {
+            for (String key : media.keySet()) {
+                JSONObject item = media.optJSONObject(key);
+                if (item == null || !"valid".equals(item.optString("status", "valid"))) {
+                    continue;
+                }
+                String u = getOriginalMediaURL(key, item);
+                if (u == null) {
+                    JSONObject s = item.optJSONObject("s");
+                    if (s == null) {
+                        continue;
+                    }
+                    u = s.optString("gif", "");
+                    if (u.isEmpty()) u = s.optString("mp4", "");
+                    if (u.isEmpty()) u = s.optString("u", "");
+                }
+                addCommentLink(u, keys, links);
+            }
+        }
+
+        String html = comment.optString("body_html", "");
+        if (!html.isEmpty()) {
+            // Reddit's JSON escapes the HTML once (&lt;a href=...&gt;) unless raw_json=1 was asked for.
+            String decoded = html.contains("&lt;") ? Parser.unescapeEntities(html, false) : html;
+            for (Element a : Jsoup.parse(decoded).select("a[href]")) {
+                addCommentLink(a.attr("href"), keys, links);
+            }
+        }
+
+        String body = Parser.unescapeEntities(comment.optString("body", ""), false).replace("\\_", "_");
+        Matcher m = COMMENT_URL.matcher(body);
+        while (m.find()) {
+            addCommentLink(m.group(), keys, links);
+        }
+        return new ArrayList<>(links);
+    }
+
+    private static void addCommentLink(String link, Set<String> keys, Set<String> links) {
+        String u = link.trim().replace("&amp;", "&");
+        while (!u.isEmpty() && ".,;:!?'*".indexOf(u.charAt(u.length() - 1)) >= 0) {
+            u = u.substring(0, u.length() - 1);
+        }
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            return;
+        }
+        u = toOriginalImageURL(u);
+        String key = u;
+        try {
+            URI uri = new URI(u);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+            if (host.endsWith("redd.it") && uri.getPath() != null && uri.getPath().length() > 1) {
+                key = "redd.it" + uri.getPath(); // i.redd.it/x.png == preview.redd.it/x.png?width=640
+            }
+        } catch (URISyntaxException e) {
+            return;
+        }
+        if (keys.add(key)) {
+            links.add(u);
         }
     }
 
@@ -543,6 +792,7 @@ public class RedditRipper extends AlbumRipper {
     }
 
     private void handleURL(String theUrl, String id, String title) {
+        theUrl = toOriginalImageURL(theUrl);
         URL originalURL;
         try {
             originalURL = new URI(theUrl).toURL();
@@ -611,7 +861,8 @@ public class RedditRipper extends AlbumRipper {
             }
         }
         for (int i = 0; i < data.length(); i++) {
-            JSONObject media = metadata.getJSONObject(data.getJSONObject(i).getString("media_id"));
+            String mediaId = data.getJSONObject(i).getString("media_id");
+            JSONObject media = metadata.getJSONObject(mediaId);
             String prefix = id + "-";
             if (Utils.getConfigBoolean("download.save_order", true)) {
                 //announcement says up to 20 (https://www.reddit.com/r/announcements/comments/hrrh23/now_you_can_make_posts_with_multiple_images/)
@@ -619,10 +870,13 @@ public class RedditRipper extends AlbumRipper {
             }
             try {
                 URL mediaURL;
-            	if (!media.getJSONObject("s").isNull("gif")) {
+                String original = getOriginalMediaURL(mediaId, media);
+                if (original != null) {
+                    mediaURL = new URI(original).toURL(); // full resolution, not the preview.redd.it copy
+                } else if (!media.getJSONObject("s").isNull("gif")) {
             		mediaURL = new URI(media.getJSONObject("s").getString("gif").replaceAll("&amp;", "&")).toURL();
             	} else {
-            		mediaURL = new URI(media.getJSONObject("s").getString("u").replaceAll("&amp;", "&")).toURL();
+            		mediaURL = new URI(toOriginalImageURL(media.getJSONObject("s").getString("u").replaceAll("&amp;", "&"))).toURL();
             	}
                 addURLToDownload(mediaURL, prefix, subdirectory);
             } catch (MalformedURLException | JSONException | URISyntaxException e) {

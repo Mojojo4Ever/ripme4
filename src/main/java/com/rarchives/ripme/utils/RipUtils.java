@@ -116,7 +116,7 @@ public class RipUtils {
         }
 
         // Direct link to image
-        p = Pattern.compile("(https?://[a-zA-Z0-9\\-.]+\\.[a-zA-Z]{2,3}(/\\S*)\\.(jpg|jpeg|gif|png|mp4)(\\?.*)?)");
+        p = Pattern.compile("(https?://[a-zA-Z0-9\\-.]+\\.[a-zA-Z]{2,}(/\\S*)\\.(jpg|jpeg|gif|png|webp|mp4|webm|mov)(\\?.*)?)", Pattern.CASE_INSENSITIVE);
         m = p.matcher(url.toExternalForm());
         if (m.matches()) {
             try {

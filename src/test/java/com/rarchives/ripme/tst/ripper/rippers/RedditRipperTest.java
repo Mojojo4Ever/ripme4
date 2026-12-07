@@ -95,6 +95,49 @@ public class RedditRipperTest extends RippersTest {
                 new URI("https://www.reddit.com/r/NSFW_GIF/comments/ennwsa/gorgeous_tits/").toURL());
     }
 
+    /** Links in a comment are found in its HTML anchors, its plain text and the images posted in it, without duplicates. */
+    @Test
+    public void testGetCommentLinks() {
+        org.json.JSONObject comment = new org.json.JSONObject()
+                .put("body", "see https://i.imgur.com/abc\\_d.jpg, and [this](https://redgifs.com/watch/foo) ![img](xyz1)")
+                .put("body_html", "&lt;div class=\"md\"&gt;&lt;p&gt;see &lt;a href=\"https://i.imgur.com/abc_d.jpg\"&gt;x&lt;/a&gt;, "
+                        + "and &lt;a href=\"https://redgifs.com/watch/foo\"&gt;this&lt;/a&gt; "
+                        + "&lt;a href=\"https://preview.redd.it/xyz1.png?width=640&amp;amp;s=a\"&gt;img&lt;/a&gt; "
+                        + "&lt;a href=\"/r/pics\"&gt;r/pics&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;")
+                .put("media_metadata", new org.json.JSONObject()
+                        .put("xyz1", new org.json.JSONObject().put("status", "valid").put("e", "Image").put("m", "image/png")
+                                .put("s", new org.json.JSONObject().put("u", "https://preview.redd.it/xyz1.png?width=1080&amp;s=b")))
+                        .put("anim2", new org.json.JSONObject().put("status", "valid").put("e", "AnimatedImage").put("m", "image/gif")
+                                .put("s", new org.json.JSONObject().put("gif", "https://preview.redd.it/anim2.gif?width=320&amp;format=mp4&amp;s=c")))
+                        .put("giphy|q", new org.json.JSONObject().put("status", "valid").put("e", "AnimatedImage")
+                                .put("s", new org.json.JSONObject().put("gif", "https://i.giphy.com/media/q/giphy.gif"))));
+
+        java.util.List<String> links = RedditRipper.getCommentLinks(comment);
+
+        // Reddit uploads come back as the original files on i.redd.it, not the resized preview.redd.it copies
+        Assertions.assertEquals(5, links.size(), links.toString());
+        Assertions.assertTrue(links.contains("https://i.redd.it/xyz1.png"), links.toString());
+        Assertions.assertTrue(links.contains("https://i.redd.it/anim2.gif"), links.toString());
+        Assertions.assertTrue(links.contains("https://i.giphy.com/media/q/giphy.gif"), links.toString());
+        Assertions.assertTrue(links.contains("https://i.imgur.com/abc_d.jpg"), links.toString());
+        Assertions.assertTrue(links.contains("https://redgifs.com/watch/foo"), links.toString());
+    }
+
+    @Test
+    public void testToOriginalImageURL() {
+        Assertions.assertEquals("https://i.redd.it/abc123.jpeg",
+                RedditRipper.toOriginalImageURL("https://preview.redd.it/abc123.jpeg?width=640&crop=smart&auto=webp&s=x"));
+        Assertions.assertEquals("https://i.redd.it/k9x2mq.png",
+                RedditRipper.toOriginalImageURL("https://preview.redd.it/my-cat-photo-v0-k9x2mq.png?width=1080&format=png&auto=webp&s=y"));
+        // a title without the -v0- id marker can't be mapped safely: left as is
+        Assertions.assertEquals("https://preview.redd.it/some-title.png?width=640",
+                RedditRipper.toOriginalImageURL("https://preview.redd.it/some-title.png?width=640"));
+        // link previews of other sites and non-Reddit links are untouched
+        Assertions.assertEquals("https://external-preview.redd.it/x.jpg?s=1",
+                RedditRipper.toOriginalImageURL("https://external-preview.redd.it/x.jpg?s=1"));
+        Assertions.assertEquals("https://i.imgur.com/a.jpg", RedditRipper.toOriginalImageURL("https://i.imgur.com/a.jpg"));
+    }
+
     @Test
     @Tag("flaky")
     public void testRedditGallery() throws IOException, URISyntaxException {
